@@ -1764,6 +1764,14 @@ static char *frankenphp_getenv(const char *name, size_t name_len) {
   return NULL;
 }
 
+#if PHP_VERSION_ID >= 80700
+/* PHP 8.7 SAPIs return a zend_string from getenv() */
+static zend_string *frankenphp_getenv_zstr(const char *name, size_t name_len) {
+  char *value = frankenphp_getenv(name, name_len);
+  return value ? zend_string_init(value, strlen(value), 0) : NULL;
+}
+#endif
+
 /* php.ini files and php_ini directives override these defaults. */
 static void frankenphp_ini_defaults(HashTable *configuration_hash) {
   if (go_is_hot_reload_enabled()) {
@@ -1788,7 +1796,11 @@ sapi_module_struct frankenphp_sapi_module = {
     frankenphp_ub_write,   /* unbuffered write */
     frankenphp_sapi_flush, /* flush */
     NULL,                  /* get uid */
+#if PHP_VERSION_ID >= 80700
+    frankenphp_getenv_zstr, /* getenv, PHP 8.7 signature */
+#else
     frankenphp_getenv,     /* getenv */
+#endif
 
     php_error, /* error handler */
 
