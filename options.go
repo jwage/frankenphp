@@ -47,6 +47,7 @@ type workerOpt struct {
 	declaredFileName       string
 	num                    int
 	maxThreads             int
+	concurrency            int
 	env                    PreparedEnv
 	requestOptions         []RequestOption
 	watch                  []string
@@ -208,6 +209,24 @@ func WithWorkerRequestOptions(options ...RequestOption) WorkerOption {
 func WithWorkerMaxThreads(num int) WorkerOption {
 	return func(w *workerOpt) error {
 		w.maxThreads = num
+
+		return nil
+	}
+}
+
+// WithWorkerConcurrency lets each thread of the worker serve up to num requests
+// at the same time, each in its own fiber. While a request waits for IO that
+// goes through PHP's IO wait hook the thread runs another one. 0 and 1 are a
+// plain worker. EXPERIMENTAL: needs a PHP build with the hook, see
+// DESIGN-async.md.
+func WithWorkerConcurrency(num int) WorkerOption {
+	return func(w *workerOpt) error {
+		if num < 0 || num > maxWorkerConcurrency {
+			w.concurrency = num
+
+			return asyncConcurrencyError(*w)
+		}
+		w.concurrency = num
 
 		return nil
 	}

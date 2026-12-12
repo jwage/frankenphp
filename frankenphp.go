@@ -433,6 +433,13 @@ func Init(options ...Option) error {
 
 	hotReloadEnabled = opt.hasHotReload()
 
+	// the IO wait hook is installed before any PHP thread exists
+	if err := startAsyncSupport(opt.workers); err != nil {
+		shutdown()
+
+		return err
+	}
+
 	mainThread, err := initPHPThreads(opt.numThreads, opt.maxThreads, opt.phpIni)
 	if err != nil {
 		shutdown()
@@ -536,6 +543,11 @@ func ServeHTTP(responseWriter http.ResponseWriter, request *http.Request) error 
 func go_ub_write(threadIndex C.uintptr_t, cBuf *C.char, length C.size_t) (C.size_t, C.bool) {
 	thread := phpThreads[threadIndex]
 	fc := thread.handler.frankenPHPContext()
+
+	if fc.aio != nil {
+		// async worker thread: queued for the goroutine that writes it
+		return length, C.bool(fc.aio.write(unsafe.Slice((*byte)(unsafe.Pointer(cBuf)), length)))
+	}
 
 	if fc.isDone {
 		// The request already finished (e.g. via fastcgi_finish_request()), so
@@ -725,6 +737,10 @@ func go_sapi_flush(threadIndex C.uintptr_t) bool {
 
 	if fc.responseWriter == nil {
 		return false
+	}
+
+	if fc.aio != nil {
+		return fc.aio.flush()
 	}
 
 	if fc.isDone {

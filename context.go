@@ -56,6 +56,11 @@ type frankenPHPContext struct {
 
 	done      chan any
 	startedAt time.Time
+
+	// memory pinned for C by a request of an async worker thread
+	pinner runtime.Pinner
+	// the body and the response of a request of an async worker thread
+	aio *asyncIO
 }
 
 // NewRequestWithContext creates a new FrankenPHP request context.
@@ -219,6 +224,24 @@ func newContextFromMessage(message any, rw http.ResponseWriter, ctx context.Cont
 func (fc *frankenPHPContext) closeContext() {
 	if fc.isDone {
 		return
+	}
+
+	// an async worker thread does not wait for a slow client: what is queued is
+	// written first, by the goroutine that then closes the context
+	if fc.aio != nil && fc.aio.deferClose() {
+		return
+	}
+
+	fc.closeContextNow()
+}
+
+func (fc *frankenPHPContext) closeContextNow() {
+	if fc.isDone {
+		return
+	}
+
+	if fc.aio != nil {
+		fc.aio.stopBody()
 	}
 
 	// Snapshot before close(fc.done): that call is what eventually lets the

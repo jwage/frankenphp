@@ -33,6 +33,9 @@ type phpThread struct {
 	// ts_free_thread.
 	forceKillMu sync.RWMutex
 	forceKill   C.force_kill_slot
+	// asyncCurrent is the request an async worker thread runs right now. Only
+	// touched on the PHP thread, so Pin() needs no lock
+	asyncCurrent *frankenPHPContext
 }
 
 // threadHandler defines how the callbacks from the C thread should be handled
@@ -342,8 +345,21 @@ func (thread *phpThread) pinCString(s string) *C.char {
 	return thread.pinString(s + "\x00")
 }
 
-func (*phpThread) updateContext(isWorker bool) {
-	C.frankenphp_update_local_thread_context(C.bool(isWorker))
+func (*phpThread) updateContext(isWorker bool, concurrency int) {
+	C.frankenphp_update_local_thread_context(C.bool(isWorker), C.int(concurrency))
+}
+
+// Pin pins memory for C. On an async worker thread several requests overlap, so
+// what a request pins is released when that request ends, not at the start of
+// the next one.
+func (thread *phpThread) Pin(pointer any) {
+	if fc := thread.asyncCurrent; fc != nil {
+		fc.pinner.Pin(pointer)
+
+		return
+	}
+
+	thread.Pinner.Pin(pointer)
 }
 
 //export go_frankenphp_before_script_execution

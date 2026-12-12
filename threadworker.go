@@ -20,9 +20,10 @@ type workerThread struct {
 	worker                  *worker
 	dummyFrankenPHPContext  *frankenPHPContext
 	workerFrankenPHPContext *frankenPHPContext
-	isBootingScript         bool // true if the worker has not reached frankenphp_handle_request yet
-	failureCount            int  // number of consecutive startup failures
-	requestCount            int  // number of requests handled since last restart
+	isBootingScript         bool         // true if the worker has not reached frankenphp_handle_request yet
+	failureCount            int          // number of consecutive startup failures
+	requestCount            int          // number of requests handled since last restart
+	async                   *asyncThread // set while an async worker script runs its scheduler
 }
 
 func convertToWorkerThread(thread *phpThread, worker *worker) {
@@ -44,7 +45,7 @@ func (handler *workerThread) beforeScriptExecution() string {
 		handler.worker.detachThread(handler.thread)
 		return handler.thread.transitionToNewHandler()
 	case state.Ready, state.TransitionComplete:
-		handler.thread.updateContext(true)
+		handler.thread.updateContext(true, handler.worker.concurrency)
 		if handler.worker.onThreadReady != nil {
 			handler.worker.onThreadReady(handler.thread.threadIndex)
 		}
@@ -110,6 +111,15 @@ func setupWorkerScript(handler *workerThread, worker *worker) {
 func tearDownWorkerScript(handler *workerThread, exitStatus int) {
 	worker := handler.worker
 	handler.dummyFrankenPHPContext = nil
+
+	// an async worker script that ended: its feeder stops, requests that were
+	// still in flight (the script crashed) are closed
+	if a := handler.async; a != nil {
+		a.stop()
+		a.closeInFlight()
+		handler.thread.asyncCurrent = nil
+		handler.async = nil
+	}
 
 	// if the worker request is not nil, the script might have crashed
 	// make sure to close the worker request context
