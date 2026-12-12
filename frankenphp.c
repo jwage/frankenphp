@@ -59,6 +59,9 @@
 #endif
 #include "emulate_php_cli.h"
 #include "frankenphp_async.h"
+#ifdef FRANKENPHP_ASYNC
+#include <php_request_context.h>
+#endif
 
 #include "_cgo_export.h"
 #include "frankenphp_arginfo.h"
@@ -706,19 +709,38 @@ bool frankenphp_shutdown_dummy_request(void) {
 }
 
 #ifdef FRANKENPHP_ASYNC
-/* Overlapping requests each have their own env tables: the scheduler moves
- * them out when a request is set aside and back when it continues. */
-void frankenphp_env_save(HashTable **prepared, HashTable **sandboxed) {
-  *prepared = prepared_env;
-  *sandboxed = sandboxed_env;
+/* Overlapping requests each have their own env tables. The request context
+ * moves them out when a request is set aside and back when it continues. The
+ * rest of the request state is the engine's and the modules'. */
+typedef struct {
+  HashTable *prepared;
+  HashTable *sandboxed;
+} frankenphp_env_state;
+
+static void frankenphp_env_suspend(void *state) {
+  frankenphp_env_state *saved = state;
+
+  saved->prepared = prepared_env;
+  saved->sandboxed = sandboxed_env;
   prepared_env = NULL;
   sandboxed_env = NULL;
 }
 
-void frankenphp_env_restore(HashTable *prepared, HashTable *sandboxed) {
-  prepared_env = prepared;
-  sandboxed_env = sandboxed;
+static void frankenphp_env_resume(const void *state) {
+  const frankenphp_env_state *saved = state;
+
+  prepared_env = saved->prepared;
+  sandboxed_env = saved->sandboxed;
 }
+
+static const php_request_state_ops frankenphp_env_ops = {
+    .name = "frankenphp.env",
+    .description = "the env tables of the request: the variables of its host "
+                   "and what putenv() set",
+    .size = sizeof(frankenphp_env_state),
+    .suspend = frankenphp_env_suspend,
+    .resume = frankenphp_env_resume,
+};
 
 void frankenphp_env_release(void) {
   if (prepared_env != NULL) {
@@ -1320,6 +1342,9 @@ static zend_class_entry *frankenphp_ce_request_body_too_large_exception;
 
 PHP_MINIT_FUNCTION(frankenphp) {
   register_frankenphp_symbols(module_number);
+#ifdef FRANKENPHP_ASYNC
+  php_request_state_register(&frankenphp_env_ops);
+#endif
   frankenphp_ce_request_body_too_large_exception =
       register_class_FrankenPHP_RequestBodyTooLargeException(zend_ce_exception);
 #ifndef PHP_WIN32

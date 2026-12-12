@@ -2,9 +2,12 @@
  * in its own fiber, and runs another while one waits for IO that goes through
  * the php_io_wait_handler hook.
  *
- * A port of the scheduler in sapi/fpm/fpm/fpm_worker.c (fpm_async_*) of the
- * php-src branch fpm-worker-async, with the FastCGI accept replaced by a wake
- * pipe owned by the Go side. See DESIGN-async.md. */
+ * The request state is not handled here: php_request_context_suspend() and
+ * _resume() move it in and out of the process, php_worker_*() do what a worker
+ * needs around a request (php_request_context.h, php_worker.h of PHP). What is
+ * left is the scheduler (the fibers, the wake pipe owned by the Go side) and
+ * the state FrankenPHP itself keeps (the env tables, registered in
+ * frankenphp.c). See DESIGN-async.md. */
 
 #include "frankenphp.h"
 #include "frankenphp_async.h"
@@ -14,41 +17,21 @@
 #include <SAPI.h>
 #include <Zend/zend_exceptions.h>
 #include <Zend/zend_fibers.h>
-#include <Zend/zend_ini.h>
 #include <errno.h>
-#include <ext/standard/basic_functions.h>
 #include <php.h>
 #include <php_main.h>
 #include <php_network.h>
-#include <php_offload.h>
 #include <php_output.h>
-#include <php_variables.h>
+#include <php_request_context.h>
+#include <php_worker.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#ifdef HAVE_PHP_SESSION
-#include <ext/session/php_session.h>
-#endif
 
 #include "_cgo_export.h"
 
 #define FA_THREAD_LOCAL __thread
-
-static const char *const fa_superglobals[] = {"_GET",   "_POST",  "_COOKIE",
-                                              "_SERVER", "_FILES", "_REQUEST",
-                                              "_SESSION"};
-#define FA_SUPERGLOBALS (sizeof(fa_superglobals) / sizeof(fa_superglobals[0]))
-
-/* the error and exception handlers of a request */
-typedef struct {
-  zval error_handler;
-  zval exception_handler;
-  int error_handler_reporting;
-  zend_stack error_reporting_stack;
-  zend_stack error_handlers;
-  zend_stack exception_handlers;
-} fa_handlers;
 
 typedef struct {
   int index;
@@ -82,23 +65,8 @@ typedef struct {
   uint64_t deadline;
   int wait_result;
 
-  /* request state while suspended */
-  sapi_globals_struct sapi;
-  zend_output_globals output;
-  zval superglobals[FA_SUPERGLOBALS];
-  char *module_state;
-  fa_handlers handlers;
-  HashTable ini_current;
-  bool has_ini_current;
-  zval http_globals[NUM_TRACK_VARS];
-  HashTable *shutdown_functions;
-  bool shutdown_swapped;
-  zend_ini_snapshot *ini_before;
-  int connection_status;
-  int header_is_being_sent;
-  int exit_status;
-  HashTable *prepared_env;
-  HashTable *sandboxed_env;
+  /* the request's state while it is set aside */
+  php_request_context *ctx;
 } fa_slot;
 
 static FA_THREAD_LOCAL struct {
@@ -115,30 +83,12 @@ static FA_THREAD_LOCAL struct {
   bool restart;
   bool started;
   /* the state of a request that has not done anything is recorded, see
-   * php_request_reset() */
+   * php_worker_boot_done() */
   bool baseline;
   bool others_in_flight;
-  bool shutdown_functions_swapped;
-  HashTable *boot_shutdown_functions;
-  zend_ini_snapshot *ini_before;
-  fa_handlers boot_handlers;
-  bool has_boot_handlers;
 } fa;
 
 static zend_function fa_frame = {ZEND_INTERNAL_FUNCTION};
-
-/* ------------------------------------------------------------------ */
-/* engine globals as plain structs, for ZTS and NTS alike              */
-
-static sapi_globals_struct *fa_sapi_globals(void) {
-  return (sapi_globals_struct *)((char *)&SG(server_context) -
-                                 offsetof(sapi_globals_struct, server_context));
-}
-
-static zend_output_globals *fa_output_globals(void) {
-  return (zend_output_globals *)((char *)&OG(handlers) -
-                                 offsetof(zend_output_globals, handlers));
-}
 
 static uint64_t fa_now(void) {
   struct timespec now;
@@ -148,39 +98,12 @@ static uint64_t fa_now(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* the ini values a request changed                                    */
-
-static void fa_ini_value_dtor(zval *value) {
-  if (Z_TYPE_P(value) == IS_STRING) {
-    zend_string_release(Z_STR_P(value));
-  }
-}
-
-static void fa_snapshot_ini(void) { fa.ini_before = zend_ini_snapshot_create(); }
-
-static void fa_forget_ini(void) {
-  if (fa.ini_before) {
-    zend_ini_snapshot_free(fa.ini_before);
-    fa.ini_before = NULL;
-  }
-}
-
-static void fa_restore_ini_values(void) {
-  if (fa.ini_before) {
-    zend_ini_snapshot_restore(fa.ini_before);
-  }
-}
-
-static void fa_restore_ini(void) {
-  fa_restore_ini_values();
-  fa_forget_ini();
-}
-
-/* ------------------------------------------------------------------ */
-/* the state between requests                                          */
+/* the state between requests: the idle hooks of the request context   */
 
 /* Enters the state between two requests: output and the SAPI are active but
- * belong to nobody, so that code the scheduler runs has somewhere to write. */
+ * belong to nobody, so that code the scheduler runs has somewhere to write.
+ * Runs at the end of php_request_context_suspend(), and by hand where a
+ * request ends. */
 static void fa_unbind(void) {
   void *server_context = SG(server_context);
 
@@ -194,8 +117,8 @@ static void fa_unbind(void) {
   SG(request_info).content_type = NULL;
   SG(request_info).content_length = 0;
   SG(request_info).cookie_data = NULL;
-  /* what a request that is set aside owns is in its slot: sapi_deactivate() of
-   * the next one would free it, and the request again when it is back */
+  /* what a request that is set aside owns is in its context: sapi_deactivate()
+   * of the next one would free it, and the request again when it is back */
   SG(request_info).path_translated = NULL;
   SG(request_info).content_type_dup = NULL;
   SG(request_info).auth_user = NULL;
@@ -207,7 +130,8 @@ static void fa_unbind(void) {
   SG(server_context) = server_context;
 }
 
-/* Leaves it, dropping whatever was produced while unbound. */
+/* Leaves it, dropping whatever was produced while unbound. Runs at the start
+ * of php_request_context_resume(), and by hand where a request starts. */
 static void fa_leave_unbound(void) {
   zend_try { php_output_end_all(); }
   zend_end_try();
@@ -220,213 +144,19 @@ static void fa_leave_unbound(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* exceptions and memory                                               */
-
-/* Deals with what a part of the request left in EG(exception): exit() ends
- * just that part, anything else is returned to the caller. */
-static zend_object *fa_take_exception(void) {
-  if (!EG(exception)) {
-    return NULL;
-  }
-
-  if (!zend_is_unwind_exit(EG(exception)) &&
-      !zend_is_graceful_exit(EG(exception)) &&
-      Z_TYPE(EG(user_exception_handler)) != IS_UNDEF) {
-    zend_user_exception_handler();
-    if (!EG(exception)) {
-      return NULL;
-    }
-  }
-
-  zend_object *exception = EG(exception);
-
-  if (zend_is_unwind_exit(exception) || zend_is_graceful_exit(exception)) {
-    zend_clear_exception();
-    return NULL;
-  }
-
-  GC_ADDREF(exception);
-  zend_clear_exception();
-  return exception;
-}
-
-/* For shutdown functions, output handlers and destructors: the response is
- * over, so what they throw is only reported. */
-static void fa_report_late_exception(void) {
-  zend_object *exception = fa_take_exception();
-
-  if (exception) {
-    zend_exception_error(exception, E_WARNING);
-  }
-}
-
-static bool fa_ran_out_of_memory(void) {
-  zend_handle_delayed_oom();
-
-  return EG(delayed_oom).state != ZEND_OOM_STATE_NONE;
-}
-
-/* ------------------------------------------------------------------ */
-/* error and exception handlers: what the script installed while booting
- * stays, what a request installed does not outlive it                 */
-
-static void fa_copy_stack(zend_stack *to, const zend_stack *from, int size,
-                          bool zvals) {
-  char *elements = zend_stack_base(from);
-
-  zend_stack_init(to, size);
-  for (int i = 0; i < zend_stack_count(from); i++) {
-    if (zvals) {
-      zval copy;
-
-      ZVAL_COPY(&copy, (zval *)(elements + i * size));
-      zend_stack_push(to, &copy);
-    } else {
-      zend_stack_push(to, elements + i * size);
-    }
-  }
-}
-
-static void fa_copy_handlers(fa_handlers *to, const fa_handlers *from) {
-  ZVAL_COPY(&to->error_handler, &from->error_handler);
-  ZVAL_COPY(&to->exception_handler, &from->exception_handler);
-  to->error_handler_reporting = from->error_handler_reporting;
-  fa_copy_stack(&to->error_reporting_stack, &from->error_reporting_stack,
-                sizeof(int), false);
-  fa_copy_stack(&to->error_handlers, &from->error_handlers, sizeof(zval), true);
-  fa_copy_stack(&to->exception_handlers, &from->exception_handlers,
-                sizeof(zval), true);
-}
-
-static void fa_destroy_handlers(fa_handlers *h) {
-  zval_ptr_dtor(&h->error_handler);
-  zval_ptr_dtor(&h->exception_handler);
-  zend_stack_clean(&h->error_reporting_stack, NULL, 1);
-  zend_stack_clean(&h->error_handlers, (void (*)(void *))ZVAL_PTR_DTOR, 1);
-  zend_stack_clean(&h->exception_handlers, (void (*)(void *))ZVAL_PTR_DTOR, 1);
-  zend_stack_destroy(&h->error_reporting_stack);
-  zend_stack_destroy(&h->error_handlers);
-  zend_stack_destroy(&h->exception_handlers);
-}
-
-/* The handlers of the running request, the engine's own copy moved out */
-static void fa_take_handlers(fa_handlers *h) {
-  h->error_handler = EG(user_error_handler);
-  h->exception_handler = EG(user_exception_handler);
-  h->error_handler_reporting = EG(user_error_handler_error_reporting);
-  h->error_reporting_stack = EG(user_error_handlers_error_reporting);
-  h->error_handlers = EG(user_error_handlers);
-  h->exception_handlers = EG(user_exception_handlers);
-}
-
-static void fa_put_handlers(const fa_handlers *h) {
-  EG(user_error_handler) = h->error_handler;
-  EG(user_exception_handler) = h->exception_handler;
-  EG(user_error_handler_error_reporting) = h->error_handler_reporting;
-  EG(user_error_handlers_error_reporting) = h->error_reporting_stack;
-  EG(user_error_handlers) = h->error_handlers;
-  EG(user_exception_handlers) = h->exception_handlers;
-}
-
-static void fa_capture_handlers(void) {
-  fa_handlers current;
-
-  if (fa.has_boot_handlers) {
-    fa_destroy_handlers(&fa.boot_handlers);
-  }
-  fa_take_handlers(&current);
-  fa_copy_handlers(&fa.boot_handlers, &current);
-  fa.has_boot_handlers = true;
-}
-
-static void fa_install_boot_handlers(void) {
-  fa_handlers fresh;
-
-  fa_copy_handlers(&fresh, &fa.boot_handlers);
-  fa_put_handlers(&fresh);
-}
-
-static void fa_restore_handlers(void) {
-  fa_handlers current;
-
-  if (!fa.has_boot_handlers) {
-    return;
-  }
-
-  fa_take_handlers(&current);
-  fa_destroy_handlers(&current);
-  fa_install_boot_handlers();
-  fa_destroy_handlers(&fa.boot_handlers);
-  fa.has_boot_handlers = false;
-}
-
-/* ------------------------------------------------------------------ */
-/* shutdown functions: those of the worker script boot are set aside during
- * a request, a request runs its own when it ends                      */
-
-static void fa_swap_shutdown_functions(void) {
-  fa.boot_shutdown_functions = BG(user_shutdown_function_names);
-  BG(user_shutdown_function_names) = NULL;
-  fa.shutdown_functions_swapped = true;
-}
-
-static void fa_run_shutdown_functions(void) {
-  php_call_shutdown_functions();
-  php_free_shutdown_functions();
-
-  BG(user_shutdown_function_names) = fa.boot_shutdown_functions;
-  fa.shutdown_functions_swapped = false;
-}
-
-/* ------------------------------------------------------------------ */
-/* superglobals                                                        */
-
-/* The request data is dropped, so that destructors of objects held by it run
- * now, while the request's output is still active. */
-static void fa_release_superglobals(void) { frankenphp_release_super_globals(); }
-
-/* ------------------------------------------------------------------ */
 /* the request's end                                                   */
 
 static void fa_end_request(fa_slot *slot) {
-  if (fa.shutdown_functions_swapped) {
-    fa_run_shutdown_functions();
-    fa_report_late_exception();
-  }
-
-  zend_try {
-    php_output_end_all();
-    fa_report_late_exception();
-  }
-  zend_end_try();
-
-  /* what each module undoes at the end of a request */
-  php_request_reset_others_in_flight = fa.others_in_flight;
-  php_request_reset(false);
-  php_request_reset_others_in_flight = false;
-  fa_restore_handlers();
-  fa.baseline = false;
-  if (fa.others_in_flight) {
-    /* the requests set aside have their own state, the next one starts from
-     * here */
-    php_request_reset_others_in_flight = true;
-    php_request_reset(true);
-    php_request_reset_others_in_flight = false;
-    fa_capture_handlers();
-    fa.baseline = true;
-  }
-  fa_report_late_exception();
-
-  zend_try {
-    fa_release_superglobals();
-    fa_report_late_exception();
-  }
-  zend_end_try();
+  /* shutdown functions, output, the modules' resets, the request data */
+  php_worker_request_end(fa.others_in_flight);
+  /* with others in flight the next request starts from the state recorded
+   * there, otherwise it is recorded again when it begins */
+  fa.baseline = fa.others_in_flight;
 
   /* a shutdown function or destructor may have run out of memory */
-  if (fa_ran_out_of_memory()) {
+  if (php_worker_ran_out_of_memory()) {
     fa.restart = true;
-    EG(delayed_oom).state = ZEND_OOM_STATE_NONE;
+    php_worker_clear_out_of_memory();
   }
 
   zend_try {
@@ -454,26 +184,15 @@ static void fa_end_request(fa_slot *slot) {
   frankenphp_env_release();
 
   zend_unset_timeout();
-  fa_restore_ini();
-  zend_set_memory_limit(PG(memory_limit));
-
-  if (PG(last_error_message)) {
-    zend_string_release(PG(last_error_message));
-    PG(last_error_message) = NULL;
-  }
-  if (PG(last_error_file)) {
-    zend_string_release(PG(last_error_file));
-    PG(last_error_file) = NULL;
-  }
-  PG(last_error_type) = 0;
-  PG(last_error_lineno) = 0;
+  /* the directives it changed, the memory limit, error_get_last() */
+  php_worker_request_cleanup();
   (void)slot;
 }
 
 /* ------------------------------------------------------------------ */
 /* suspending and resuming                                             */
 
-/* php_io_wait_handler: suspends the running request instead of blocking */
+/* the IO wait handler: suspends the running request instead of blocking */
 static int fa_wait(struct pollfd *fds, unsigned int nfds, int timeout_ms) {
   fa_slot *slot = fa.current;
   zend_fiber_transfer transfer = {0};
@@ -585,7 +304,7 @@ static bool fa_begin(fa_slot *slot) {
     PG(connection_status) = PHP_CONNECTION_NORMAL;
 
     /* this also applies the configuration of the request's host and directory */
-    fa_snapshot_ini();
+    php_worker_request_begin();
     sapi_activate();
 
     if (PG(expose_php)) {
@@ -607,7 +326,7 @@ static bool fa_begin(fa_slot *slot) {
       php_output_set_implicit_flush(1);
     }
 
-    frankenphp_reset_super_globals();
+    php_worker_import_superglobals();
   }
   zend_catch { ok = false; }
   zend_end_try();
@@ -625,7 +344,7 @@ static bool fa_begin(fa_slot *slot) {
     /* a fatal error while the modules start (a session handler, say) must
      * not end the script under the requests that are in flight */
     zend_try {
-      php_request_reset(true);
+      php_worker_boot_done();
       started = true;
     }
     zend_end_try();
@@ -636,13 +355,11 @@ static bool fa_begin(fa_slot *slot) {
       fa.restart = true;
       return false;
     }
-    fa_capture_handlers();
     fa.baseline = true;
   }
 
   /* A client going away must not unwind the worker script. */
   PG(ignore_user_abort) = 1;
-  fa_swap_shutdown_functions();
   EG(exit_status) = 0;
 
   (void)slot;
@@ -682,11 +399,11 @@ static ZEND_STACK_ALIGNED void fa_execute(zend_fiber_transfer *transfer) {
                             NULL);
       }
 
-      if (fa_ran_out_of_memory()) {
+      if (php_worker_ran_out_of_memory()) {
         zend_bailout();
       }
 
-      zend_object *exception = fa_take_exception();
+      zend_object *exception = php_worker_take_exception();
       if (exception) {
         slot->uncaught = true;
         zend_exception_error(exception, E_ERROR);
@@ -707,150 +424,12 @@ static ZEND_STACK_ALIGNED void fa_execute(zend_fiber_transfer *transfer) {
   transfer->flags = 0;
 }
 
-/* The directives the request changed, with the values it gave them. They are
- * put back to what the script configured, which is what other requests start
- * from. */
-static void fa_park_ini(fa_slot *slot) {
-  zend_string *name;
-  zend_ini_entry *entry;
+/* Moves the state of the running request into its context. The idle hook
+ * (fa_unbind) runs at the end of the suspend. */
+static void fa_park(fa_slot *slot) { php_request_context_suspend(slot->ctx); }
 
-  zend_hash_init(&slot->ini_current, 0, NULL, fa_ini_value_dtor, 0);
-  slot->has_ini_current = true;
-
-  if (EG(modified_ini_directives)) {
-    ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(EG(modified_ini_directives), name,
-                                      entry) {
-      zval value;
-
-      if (!entry->value ||
-          (fa.ini_before &&
-           zend_ini_snapshot_is_unchanged(fa.ini_before, name, entry))) {
-        continue;
-      }
-      ZVAL_STR_COPY(&value, entry->value);
-      zend_hash_add_new(&slot->ini_current, name, &value);
-    }
-    ZEND_HASH_FOREACH_END();
-  }
-
-  fa_restore_ini_values();
-}
-
-static void fa_unpark_ini(fa_slot *slot) {
-  zend_string *name;
-  zval *value;
-
-  if (!slot->has_ini_current) {
-    return;
-  }
-
-  php_request_ini_restoring = true;
-  ZEND_HASH_MAP_FOREACH_STR_KEY_VAL(&slot->ini_current, name, value) {
-    zend_try {
-      zend_alter_ini_entry_ex(name, Z_STR_P(value), PHP_INI_SYSTEM,
-                              PHP_INI_STAGE_RUNTIME, /* force_change */ true);
-    }
-    zend_end_try();
-  }
-  ZEND_HASH_FOREACH_END();
-  php_request_ini_restoring = false;
-
-  zend_hash_destroy(&slot->ini_current);
-  slot->has_ini_current = false;
-}
-
-/* Moves the state of the running request into its slot */
-static void fa_park(fa_slot *slot) {
-  slot->sapi = *fa_sapi_globals();
-  slot->output = *fa_output_globals();
-  php_request_state_save(slot->module_state);
-
-  for (size_t i = 0; i < FA_SUPERGLOBALS; i++) {
-    zval *value = zend_hash_str_find(&EG(symbol_table), fa_superglobals[i],
-                                     strlen(fa_superglobals[i]));
-
-    ZVAL_UNDEF(&slot->superglobals[i]);
-    if (value) {
-      ZVAL_COPY(&slot->superglobals[i], value);
-      zend_hash_str_del(&EG(symbol_table), fa_superglobals[i],
-                        strlen(fa_superglobals[i]));
-    }
-  }
-  for (int i = 0; i < NUM_TRACK_VARS; i++) {
-    /* $_ENV is shared */
-    if (i != TRACK_VARS_ENV) {
-      ZVAL_COPY_VALUE(&slot->http_globals[i], &PG(http_globals)[i]);
-      ZVAL_UNDEF(&PG(http_globals)[i]);
-    }
-  }
-
-  fa_take_handlers(&slot->handlers);
-  fa_install_boot_handlers();
-  fa_park_ini(slot);
-
-  slot->shutdown_swapped = fa.shutdown_functions_swapped;
-  if (slot->shutdown_swapped) {
-    slot->shutdown_functions = BG(user_shutdown_function_names);
-    BG(user_shutdown_function_names) = fa.boot_shutdown_functions;
-    fa.shutdown_functions_swapped = false;
-  }
-
-  slot->ini_before = fa.ini_before;
-  fa.ini_before = NULL;
-
-  slot->connection_status = PG(connection_status);
-  slot->header_is_being_sent = PG(header_is_being_sent);
-  slot->exit_status = EG(exit_status);
-  frankenphp_env_save(&slot->prepared_env, &slot->sandboxed_env);
-
-  fa_unbind();
-}
-
-static void fa_unpark(fa_slot *slot) {
-  fa_leave_unbound();
-
-  *fa_sapi_globals() = slot->sapi;
-  *fa_output_globals() = slot->output;
-  /* the reverse of fa_park(): the ini values go back while the modules are
-   * still in the state of a request that has done nothing (a session ini
-   * setting cannot change once a session is active) */
-  fa_unpark_ini(slot);
-  php_request_state_restore(slot->module_state);
-
-  for (size_t i = 0; i < FA_SUPERGLOBALS; i++) {
-    if (!Z_ISUNDEF(slot->superglobals[i])) {
-      zend_hash_str_update(&EG(symbol_table), fa_superglobals[i],
-                           strlen(fa_superglobals[i]), &slot->superglobals[i]);
-    }
-  }
-  for (int i = 0; i < NUM_TRACK_VARS; i++) {
-    if (i != TRACK_VARS_ENV) {
-      zval_ptr_dtor_nogc(&PG(http_globals)[i]);
-      ZVAL_COPY_VALUE(&PG(http_globals)[i], &slot->http_globals[i]);
-    }
-  }
-
-  {
-    fa_handlers boot;
-
-    fa_take_handlers(&boot);
-    fa_destroy_handlers(&boot);
-    fa_put_handlers(&slot->handlers);
-  }
-
-  if (slot->shutdown_swapped) {
-    fa.boot_shutdown_functions = BG(user_shutdown_function_names);
-    BG(user_shutdown_function_names) = slot->shutdown_functions;
-    fa.shutdown_functions_swapped = true;
-  }
-
-  fa.ini_before = slot->ini_before;
-
-  PG(connection_status) = slot->connection_status;
-  PG(header_is_being_sent) = slot->header_is_being_sent;
-  EG(exit_status) = slot->exit_status;
-  frankenphp_env_restore(slot->prepared_env, slot->sandboxed_env);
-}
+/* The idle hook (fa_leave_unbound) runs first, then the request is back. */
+static void fa_unpark(fa_slot *slot) { php_request_context_resume(slot->ctx); }
 
 /* Runs the request until it waits again or is done */
 static void fa_switch_to(fa_slot *slot) {
@@ -938,14 +517,10 @@ static void fa_finish(fa_slot *slot) {
 static void fa_reset(void) {
   if (fa.slots) {
     for (int i = 0; i < fa.size; i++) {
-      free(fa.slots[i].module_state);
+      php_request_context_destroy(fa.slots[i].ctx);
     }
     free(fa.slots);
   }
-  if (fa.has_boot_handlers) {
-    fa_destroy_handlers(&fa.boot_handlers);
-  }
-  fa_forget_ini();
   memset(&fa, 0, sizeof(fa));
 }
 
@@ -973,6 +548,9 @@ void frankenphp_async_abort(void) {
     fa_finish(slot);
   }
   go_frankenphp_async_stop(frankenphp_thread_index());
+  /* nothing of a request is left to end: what the engine shutdown has to run
+   * and restore is put back in place */
+  php_worker_request_abort();
   fa_reset();
 }
 
@@ -1023,7 +601,7 @@ static bool fa_init(zend_fcall_info_cache *fcc) {
     fa.slots[i].index = i;
     ZVAL_UNDEF(&fa.slots[i].params);
     ZVAL_UNDEF(&fa.slots[i].retval);
-    fa.slots[i].module_state = malloc(php_request_state_size() + 1);
+    fa.slots[i].ctx = php_request_context_create();
   }
 
   /* the dummy request that ran the worker script's boot is over */
@@ -1233,8 +811,11 @@ bool frankenphp_async_handle_request(zend_fcall_info *fci,
 bool frankenphp_async_supported(void) { return true; }
 
 bool frankenphp_async_install(void) {
-  php_io_wait_handler = fa_wait;
-  return true;
+  /* process wide, once, before the PHP threads start: fa_wait() finds the
+   * scheduler of the calling thread itself */
+  php_io_wait_set_handler(fa_wait);
+  php_request_context_set_idle(fa_unbind, fa_leave_unbound);
+  return php_io_wait_can_yield();
 }
 
 #else /* !FRANKENPHP_ASYNC */
