@@ -2,8 +2,9 @@
 
 Status: experiment on branch `async-worker-mode`. Not for upstream as is. It
 needs a PHP build that carries the IO wait hooks of the php-src branch
-`fpm-worker-async` (`php_io_wait_handler`, `php_request_state_ops`,
-`php_request_reset`, see `sapi/fpm/docs/IO-HOOK.md` there). On a PHP without
+`fpm-worker-async` (`php_io_wait_handler`, the request context
+`php_request_context_*` and the worker lifecycle `php_worker_*`, see
+`sapi/fpm/docs/IO-HOOK.md` and `REQUEST-CONTEXT.md` there). On a PHP without
 those symbols the async code is not compiled in (`FRANKENPHP_ASYNC`, below) and
 nothing changes.
 
@@ -84,24 +85,27 @@ request's context and is released when that request finishes.
 ## The PHP side (`frankenphp_async.c`)
 
 A port of the scheduler in `sapi/fpm/fpm/fpm_worker.c` (`fpm_async_*`), with the
-FastCGI accept replaced by the wake pipe. Nothing in it duplicates what a
-module does for itself: a module's state is moved by `php_request_state_save()`
-and `php_request_state_restore()`, and what a request leaves behind is undone
-by `php_request_reset(false)`.
+FastCGI accept replaced by the wake pipe. It does not know what request state
+is: `php_request_context_suspend()` and `_resume()` (one context per slot) move
+all of it, `php_worker_request_begin()`, `_end()` and `_cleanup()` do what a
+worker needs around a request, and `php_worker_boot_done()` records the state a
+request starts from. The only state FrankenPHP keeps itself, the env tables, is
+one `php_request_state_ops` entry (`frankenphp.env`, in `frankenphp.c`).
 
-- `php_io_wait_handler = frankenphp_async_wait`. The handler is a process wide
-  pointer but is only installed when some worker has `concurrency > 1`. On a
+- `php_io_wait_set_handler(fa_wait)`, with `php_request_context_set_idle()` for
+  the unbound state, once, before the PHP threads start. The handler is a
+  process wide pointer but is only installed when some worker has
+  `concurrency > 1`. On a
   thread that is not inside a fiber of its own scheduler (every other FrankenPHP
   thread) it calls `poll()`.
-- One slot per request in flight: a `zend_fiber_context`, the request's saved
-  `sapi_globals`, output globals, module state, superglobals, error/exception
-  handlers, ini values, shutdown functions, the per-thread env tables
-  (`prepared_env`, `sandboxed_env`) and an execution time budget.
+- One slot per request in flight: a `zend_fiber_context`, a
+  `php_request_context` that holds the request's state while it is set aside,
+  and an execution time budget.
 - The fiber entry point runs the same request startup a plain worker runs
   (`frankenphp_update_request_context()`, `sapi_activate()`, output activation,
   superglobal import) and calls the handler. When the callable returns it runs
-  the request shutdown (shutdown functions, output flush, `php_request_reset(false)`,
-  `sapi_deactivate()`) and reports the request finished to Go.
+  the request shutdown (`php_worker_request_end()`: shutdown functions, output flush, the modules'
+  resets; then `sapi_deactivate()` and `php_worker_request_cleanup()`) and reports the request finished to Go.
 - Between requests the worker script's own context sits in an activated but
   detached ("unbound") state, as in FPM: the scheduler can run user code there
   (the loop body of the script) without touching a request.
@@ -157,7 +161,7 @@ branch. In particular, in this SAPI:
 ## Build and flags
 
 `frankenphp_async.c` is compiled when `php_io_wait_handler` exists; the check is
-done in the C header with `__has_include(<php_offload.h>)`. Without it
+done in the C header with `__has_include(<php_worker.h>)`. Without it
 `concurrency > 1` is rejected at startup with a clear error.
 
 ## As built: differences found while implementing
@@ -170,7 +174,7 @@ done in the C header with `__has_include(<php_offload.h>)`. Without it
   notice a changed PHP header, so after rebuilding PHP run `go clean -cache`
   (a stale object file crashed the server under load).
 - Several threads run the scheduler, so the PHP build must keep its boot state
-  thread-local under ZTS (`php_request_reset_others_in_flight`, the SPL
+  thread-local under ZTS (the boot state of `php_request_context.c`, the SPL
   autoloader snapshot, ...) and lock the offload pipe cache; the php-src branch
   does since commit 47a5b92f6b. Before that, 2 async threads under load
   corrupted the heap.
