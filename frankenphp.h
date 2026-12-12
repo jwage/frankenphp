@@ -188,7 +188,12 @@ int frankenphp_new_main_thread(int num_threads);
 bool frankenphp_new_php_thread(uintptr_t thread_index);
 
 bool frankenphp_shutdown_dummy_request(void);
-void frankenphp_update_local_thread_context(bool is_worker);
+void frankenphp_update_local_thread_context(bool is_worker, int concurrency);
+
+/* Async worker mode needs the IO wait hooks of a PHP that carries them */
+bool frankenphp_async_supported(void);
+/* Installs php_io_wait_handler, once, before any PHP thread starts */
+bool frankenphp_async_install(void);
 
 int frankenphp_execute_script_cli(char *script, int argc, char **argv,
                                   bool eval);
