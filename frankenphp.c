@@ -740,6 +740,7 @@ static const php_request_state_ops frankenphp_env_ops = {
     .size = sizeof(frankenphp_env_state),
     .suspend = frankenphp_env_suspend,
     .resume = frankenphp_env_resume,
+    .scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
 };
 
 void frankenphp_env_release(void) {
