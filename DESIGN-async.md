@@ -92,7 +92,8 @@ worker needs around a request, and `php_worker_boot_done()` records the state a
 request starts from. The only state FrankenPHP keeps itself, the env tables, is
 one `php_request_state_ops` entry (`frankenphp.env`, in `frankenphp.c`).
 
-- `php_io_wait_set_handler(fa_wait)`, with `php_request_context_set_idle()` for
+- `php_io_wait_claim("frankenphp", fa_wait, fa_can_yield)` (a refused claim means another
+  runtime owns the hook: no concurrency), with `php_request_context_set_idle()` for
   the unbound state, once, before the PHP threads start. The handler is a
   process wide pointer but is only installed when some worker has
   `concurrency > 1`. On a

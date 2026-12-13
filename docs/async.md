@@ -24,7 +24,7 @@ request would block in a PHP IO wait, the thread switches to another one.
 ## Requirements
 
 - A ZTS PHP build with the IO wait hook and the request context API
-  (`php_io_wait_set_handler()`, `php_request_context_*`, `php_worker_*`), as in
+  (`php_io_wait_claim()`, `php_request_context_*`, `php_worker_*`), as in
   the `fpm-worker-async` branch of the PHP fork. Without them FrankenPHP refuses to start with a
   `concurrency` above 1 and the error names the missing hooks.
 - Not available on Windows.

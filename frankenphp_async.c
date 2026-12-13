@@ -812,10 +812,13 @@ bool frankenphp_async_supported(void) { return true; }
 
 bool frankenphp_async_install(void) {
   /* process wide, once, before the PHP threads start: fa_wait() finds the
-   * scheduler of the calling thread itself */
-  php_io_wait_set_handler(fa_wait);
+   * scheduler of the calling thread itself. The hook has one owner: claim it by
+   * name, and run no request side by side when another runtime holds it. */
+  if (!php_io_wait_claim("frankenphp", fa_wait, fa_can_yield)) {
+    return false;
+  }
   php_request_context_set_idle(fa_unbind, fa_leave_unbound);
-  return php_io_wait_can_yield();
+  return true;
 }
 
 #else /* !FRANKENPHP_ASYNC */
