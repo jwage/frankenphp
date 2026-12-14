@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The async worker mode needs a PHP with the IO wait hooks. Without them the
+// The async worker mode needs a PHP with the IO provider API. Without it the
 // worker is refused at startup, and these tests are skipped.
 func startAsyncWorker(t *testing.T, script string, threads, concurrency int) http.HandlerFunc {
 	t.Helper()
@@ -31,7 +31,7 @@ func startAsyncWorker(t *testing.T, script string, threads, concurrency int) htt
 		frankenphp.WithNumThreads(threads+1),
 		frankenphp.WithWorkers("async", testDataDir+script, threads, frankenphp.WithWorkerConcurrency(concurrency)),
 	)
-	if err != nil && strings.Contains(err.Error(), "IO wait hooks") {
+	if err != nil && strings.Contains(err.Error(), "IO provider API") {
 		t.Skip(err)
 	}
 	require.NoError(t, err)
@@ -387,7 +387,7 @@ func TestAsyncWorkerFatalErrorLosesNoOtherRequest(t *testing.T) {
 	}
 }
 
-// Without the IO wait hooks a worker with concurrency above 1 is refused at
+// Without the IO provider API a worker with concurrency above 1 is refused at
 // startup with an error that says why; with them there is nothing to check.
 func TestAsyncWorkerRefusedWithoutHooks(t *testing.T) {
 	err := frankenphp.Init(
@@ -397,9 +397,9 @@ func TestAsyncWorkerRefusedWithoutHooks(t *testing.T) {
 	)
 	if err == nil {
 		frankenphp.Shutdown()
-		t.Skip("this PHP has the IO wait hooks")
+		t.Skip("this PHP has the IO provider API")
 	}
 
-	assert.ErrorContains(t, err, "IO wait hooks")
+	assert.ErrorContains(t, err, "IO provider API")
 	assert.ErrorContains(t, err, "concurrency")
 }

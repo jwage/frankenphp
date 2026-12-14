@@ -433,7 +433,7 @@ func Init(options ...Option) error {
 
 	hotReloadEnabled = opt.hasHotReload()
 
-	// the IO wait hook is installed before any PHP thread exists
+	// the process wide part of async workers is set up before any PHP thread exists
 	if err := startAsyncSupport(opt.workers); err != nil {
 		shutdown()
 

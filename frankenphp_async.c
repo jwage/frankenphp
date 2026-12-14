@@ -1,6 +1,7 @@
 /* Async worker mode: one worker thread serves several requests at once, each
  * in its own fiber, and runs another while one waits for IO that goes through
- * the php_io_wait_handler hook.
+ * the IO provider API of PHP (php_io_hooks.h): FrankenPHP registers a provider
+ * for each async worker thread, whose run() parks the request.
  *
  * The request state is not handled here: php_request_context_suspend() and
  * _resume() move it in and out of the process, php_worker_*() do what a worker
@@ -19,9 +20,12 @@
 #include <Zend/zend_fibers.h>
 #include <errno.h>
 #include <php.h>
+#include <php_io_hooks.h>
+#include <php_io_hooks_ext.h>
 #include <php_main.h>
 #include <php_network.h>
 #include <php_output.h>
+#include <php_poll.h>
 #include <php_request_context.h>
 #include <php_worker.h>
 #include <poll.h>
@@ -192,44 +196,302 @@ static void fa_end_request(fa_slot *slot) {
 /* ------------------------------------------------------------------ */
 /* suspending and resuming                                             */
 
-/* the IO wait handler: suspends the running request instead of blocking */
-static int fa_wait(struct pollfd *fds, unsigned int nfds, int timeout_ms) {
-  fa_slot *slot = fa.current;
-  zend_fiber_transfer transfer = {0};
-
-  if (!slot || slot->aborting || zend_fiber_switch_blocked()) {
-    /* every other thread, and the one place where a request that could give
-     * way does not: a fiber switch is not allowed in a destructor or the
-     * garbage collector */
-    return poll(fds, nfds, timeout_ms);
-  }
-
-  for (unsigned int i = 0; i < nfds; i++) {
-    fds[i].revents = 0;
-  }
-
-  slot->fds = fds;
-  slot->nfds = nfds;
-  slot->deadline = timeout_ms < 0 ? 0 : fa_now() + timeout_ms;
-  slot->resume_context = EG(current_fiber_context);
-
-  transfer.context = slot->caller;
-  ZVAL_NULL(&transfer.value);
-  zend_fiber_switch_context(&transfer);
-
-  if (slot->aborting) {
-    zend_bailout();
-  }
-
-  return slot->wait_result;
-}
-
 /* Whether the running request can give way to another one */
 static bool fa_can_yield(void) {
   fa_slot *slot = fa.current;
 
   return slot && !slot->aborting && !zend_fiber_switch_blocked() &&
          EG(current_fiber_context) != slot->caller;
+}
+
+/* ------------------------------------------------------------------ */
+/* the IO provider of the thread                                       */
+
+static short fa_poll_events(uint32_t events) {
+  return (short)(((events & (PHP_POLL_READ | PHP_POLL_PROCESS | PHP_POLL_SIGNAL))
+                      ? POLLIN
+                      : 0) |
+                 ((events & PHP_POLL_WRITE) ? POLLOUT : 0) |
+                 ((events & PHP_POLL_PRI) ? POLLPRI : 0));
+}
+
+static uint32_t fa_revents(short revents) {
+  return ((revents & POLLIN) ? PHP_POLL_READ : 0) |
+         ((revents & POLLOUT) ? PHP_POLL_WRITE : 0) |
+         ((revents & POLLPRI) ? PHP_POLL_PRI : 0) |
+         ((revents & (POLLERR | POLLNVAL)) ? PHP_POLL_ERROR : 0) |
+         ((revents & POLLHUP) ? PHP_POLL_HUP : 0);
+}
+
+/* The readiness an operation waits for, 0 for one that waits for time only or
+ * that the provider does not wait for. A read, write, accept or connect gets
+ * here when its call found that it would block: the wait is for the
+ * descriptor, and the core tries the call again (Ready). */
+static uint32_t fa_op_events(const php_io_op *op) {
+  switch (op->type) {
+  case PHP_IO_OP_POLL:
+    return op->u.poll.events;
+  case PHP_IO_OP_READ:
+  case PHP_IO_OP_RECV:
+  case PHP_IO_OP_ACCEPT:
+  case PHP_IO_OP_WAITPID:
+  case PHP_IO_OP_SIGWAIT:
+    return PHP_POLL_READ;
+  case PHP_IO_OP_WRITE:
+  case PHP_IO_OP_SEND:
+    return PHP_POLL_WRITE;
+  case PHP_IO_OP_CONNECT:
+    /* a connect that was not started is the core's to start */
+    return (op->flags & PHP_IO_OP_F_CONNECT_STARTED) ? PHP_POLL_WRITE : 0;
+  default:
+    return 0;
+  }
+}
+
+/* An Any whose members are all polls on a descriptor or timers */
+static bool fa_any_members(const php_io_op *op) {
+  for (uint32_t i = 0; i < op->u.any.n; i++) {
+    const php_io_op *m = op->u.any.ops[i];
+
+    if (m->type == PHP_IO_OP_TIMER) {
+      continue;
+    }
+    if (m->type != PHP_IO_OP_POLL || m->fd == SOCK_ERR ||
+        !fa_poll_events(m->u.poll.events)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* The wait of a request that is being torn down fails with the unwind
+ * exception of exit() pending: it runs destructors, no catch of the request
+ * can take it, and every later wait of the request fails the same way. */
+static zend_result fa_wait_cancelled(php_io_op_result *result) {
+  if (!EG(exception)) {
+    zend_throw_unwind_exit();
+  }
+  result->status = PHP_IO_CANCELLED;
+  result->res = -1;
+  result->error = ECANCELED;
+  return FAILURE;
+}
+
+/* The provider's run(): parks the running request while the operation waits,
+ * instead of blocking the thread. Answers Unsupported (the core waits itself,
+ * blocking) where the request cannot give way: outside a request of this
+ * scheduler, and where a fiber switch is not allowed (a destructor, the
+ * garbage collector). Files, fsync and name lookups are the core's too. */
+static zend_result fa_io_run(php_io_hooks *hooks, php_io_op *op,
+                             php_io_op_result *result) {
+  fa_slot *slot = fa.current;
+  zend_fiber_transfer transfer = {0};
+  php_io_op *single[1] = {op};
+  php_io_op **members = single;
+  uint32_t n_members = 1;
+  bool is_any = op->type == PHP_IO_OP_ANY;
+
+  (void)hooks;
+  result->index = 0;
+  result->res = 0;
+  result->error = 0;
+
+  switch (op->type) {
+  case PHP_IO_OP_POLL:
+  case PHP_IO_OP_READ:
+  case PHP_IO_OP_RECV:
+  case PHP_IO_OP_ACCEPT:
+  case PHP_IO_OP_WRITE:
+  case PHP_IO_OP_SEND:
+  case PHP_IO_OP_CONNECT:
+  case PHP_IO_OP_WAITPID:
+  case PHP_IO_OP_SIGWAIT:
+    if (op->fd == SOCK_ERR || !fa_poll_events(fa_op_events(op))) {
+      result->status = PHP_IO_UNSUPPORTED;
+      return SUCCESS;
+    }
+    break;
+  case PHP_IO_OP_TIMER:
+    break;
+  case PHP_IO_OP_ANY:
+    if (!fa_any_members(op)) {
+      result->status = PHP_IO_UNSUPPORTED;
+      return SUCCESS;
+    }
+    members = op->u.any.ops;
+    n_members = op->u.any.n;
+    break;
+  default:
+    result->status = PHP_IO_UNSUPPORTED;
+    return SUCCESS;
+  }
+
+  if (slot && slot->aborting) {
+    return fa_wait_cancelled(result);
+  }
+  if (!slot || zend_fiber_switch_blocked() ||
+      EG(current_fiber_context) == slot->caller) {
+    result->status = PHP_IO_UNSUPPORTED;
+    return SUCCESS;
+  }
+
+  struct pollfd stack_fds[8];
+  int stack_member_fd[8];
+  struct pollfd *fds =
+      n_members <= 8 ? stack_fds : safe_emalloc(n_members, sizeof(*fds), 0);
+  int *member_fd = n_members <= 8
+                       ? stack_member_fd
+                       : safe_emalloc(n_members, sizeof(int), 0);
+  unsigned int nfds = 0;
+
+  for (uint32_t i = 0; i < n_members; i++) {
+    const php_io_op *m = members[i];
+
+    member_fd[i] = -1;
+    if (m->type != PHP_IO_OP_TIMER) {
+      fds[nfds].fd = m->fd;
+      fds[nfds].events = fa_poll_events(fa_op_events(m));
+      fds[nfds].revents = 0;
+      member_fd[i] = (int)nfds++;
+    }
+  }
+
+  int ready;
+
+  for (;;) {
+    /* the first of the deadlines of the members, now */
+    int timeout_ms = -1;
+
+    for (uint32_t i = 0; i < n_members; i++) {
+      int ms = php_deadline_to_timeout_ms(&members[i]->deadline);
+
+      if (ms >= 0 && (timeout_ms < 0 || ms < timeout_ms)) {
+        timeout_ms = ms;
+      }
+    }
+
+    if (timeout_ms == 0) {
+      /* a non-blocking op, or a deadline that has passed: one look */
+      ready = nfds ? poll(fds, nfds, 0) : 0;
+      break;
+    }
+
+    for (unsigned int i = 0; i < nfds; i++) {
+      fds[i].revents = 0;
+    }
+    slot->fds = fds;
+    slot->nfds = nfds;
+    slot->deadline = timeout_ms < 0 ? 0 : fa_now() + timeout_ms;
+    slot->resume_context = EG(current_fiber_context);
+
+    transfer.context = slot->caller;
+    ZVAL_NULL(&transfer.value);
+    zend_fiber_switch_context(&transfer);
+
+    slot->fds = NULL;
+    slot->nfds = 0;
+    slot->deadline = 0;
+
+    if (slot->aborting) {
+      if (fds != stack_fds) {
+        efree(fds);
+        efree(member_fd);
+      }
+      return fa_wait_cancelled(result);
+    }
+    ready = slot->wait_result;
+    if (ready != 0) {
+      break;
+    }
+    /* nothing is ready: the deadline has passed, or the wakeup was early.
+     * The deadlines are looked at again. */
+  }
+
+  if (ready < 0) {
+    result->status = PHP_IO_DONE;
+    result->res = -1;
+    result->error = errno ? errno : EIO;
+  } else if (is_any) {
+    uint32_t n_results = 0;
+
+    for (uint32_t i = 0; i < n_members; i++) {
+      const php_io_op *m = members[i];
+      php_io_op_result *r = &op->u.any.results[n_results];
+
+      if (m->type == PHP_IO_OP_TIMER) {
+        if (php_deadline_to_timeout_ms(&((php_io_op *)m)->deadline) == 0) {
+          r->status = PHP_IO_DONE;
+          r->index = i;
+          r->res = 0;
+          r->error = 0;
+          n_results++;
+        }
+      } else if (fds[member_fd[i]].revents) {
+        r->status = PHP_IO_DONE;
+        r->index = i;
+        r->res = fa_revents(fds[member_fd[i]].revents);
+        r->error = 0;
+        n_results++;
+      }
+    }
+    op->u.any.n_results = n_results;
+    result->status = PHP_IO_DONE;
+  } else if (op->type == PHP_IO_OP_TIMER) {
+    result->status = PHP_IO_DONE;
+  } else if (ready == 0) {
+    result->status = PHP_IO_TIMEOUT;
+  } else {
+    result->status = op->type == PHP_IO_OP_POLL ? PHP_IO_DONE : PHP_IO_READY;
+    result->res = fa_revents(fds[0].revents);
+  }
+
+  if (fds != stack_fds) {
+    efree(fds);
+    efree(member_fd);
+  }
+  return SUCCESS;
+}
+
+static void fa_io_dtor(php_io_hooks *hooks) { (void)hooks; }
+
+static bool fa_io_can_yield(php_io_hooks *hooks) {
+  (void)hooks;
+  return fa_can_yield();
+}
+
+static const php_io_hooks_ext_ops fa_io_ops = {
+    .base = {.run = fa_io_run, .add = NULL, .remove = NULL, .dtor = fa_io_dtor},
+    .can_yield = fa_io_can_yield,
+    .owner = "frankenphp",
+    .ext_flags = 0,
+};
+
+/* the provider of this thread (FG(io_hooks) is per thread) */
+static FA_THREAD_LOCAL php_io_hooks fa_hooks;
+
+/* Registers the provider on the calling worker thread. Another provider is
+ * not replaced: two owners would each park the same request their own way. */
+static bool fa_provider_install(void) {
+  if (php_io_hooks_current() == &fa_hooks) {
+    return true;
+  }
+  if (php_io_hooks_current() != NULL) {
+    zend_throw_error(NULL,
+                     "Requests cannot run side by side: the IO provider is "
+                     "owned by %s, not by FrankenPHP",
+                     php_io_hooks_owner() ? php_io_hooks_owner()
+                                          : "another provider");
+    return false;
+  }
+  fa_hooks.ops = &fa_io_ops.base;
+  fa_hooks.flags = 0;
+  return php_io_hooks_ext_register(&fa_hooks, &fa_io_ops) == SUCCESS;
+}
+
+static void fa_provider_uninstall(void) {
+  if (php_io_hooks_current() == &fa_hooks) {
+    php_io_hooks_ext_unregister();
+  }
 }
 
 /* Waits for the goroutines that read the body and write the response */
@@ -515,6 +777,7 @@ static void fa_finish(fa_slot *slot) {
 /* Forgets the scheduler of a worker script that ended: the next run of the
  * script starts from nothing. */
 static void fa_reset(void) {
+  fa_provider_uninstall();
   if (fa.slots) {
     for (int i = 0; i < fa.size; i++) {
       php_request_context_destroy(fa.slots[i].ctx);
@@ -584,8 +847,14 @@ static bool fa_init(zend_fcall_info_cache *fcc) {
     return true;
   }
 
+  /* the waits of the requests go through this thread's provider */
+  if (!fa_provider_install()) {
+    return false;
+  }
+
   int fd = go_frankenphp_async_start(frankenphp_thread_index());
   if (fd < 0) {
+    fa_provider_uninstall();
     return false;
   }
 
@@ -627,7 +896,9 @@ bool frankenphp_async_handle_request(zend_fcall_info *fci,
   }
 
   if (!fa_init(fcc)) {
-    zend_throw_error(NULL, "async worker mode could not be started");
+    if (!EG(exception)) {
+      zend_throw_error(NULL, "async worker mode could not be started");
+    }
     return false;
   }
 
@@ -811,12 +1082,9 @@ bool frankenphp_async_handle_request(zend_fcall_info *fci,
 bool frankenphp_async_supported(void) { return true; }
 
 bool frankenphp_async_install(void) {
-  /* process wide, once, before the PHP threads start: fa_wait() finds the
-   * scheduler of the calling thread itself. The hook has one owner: claim it by
-   * name, and run no request side by side when another runtime holds it. */
-  if (!php_io_wait_claim("frankenphp", fa_wait, fa_can_yield)) {
-    return false;
-  }
+  /* process wide, once, before the PHP threads start. The IO provider is
+   * registered by each worker thread when its scheduler starts (fa_init()),
+   * as FG(io_hooks) is per thread. */
   php_request_context_set_idle(fa_unbind, fa_leave_unbound);
   return true;
 }

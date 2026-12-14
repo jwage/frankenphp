@@ -54,7 +54,7 @@ type asyncThread struct {
 // before the scheduler took it.
 var ErrAsyncWorkerStopped = ErrRejected{"worker stopped", 503}
 
-var errAsyncUnsupported = errors.New("concurrency > 1 needs a PHP build with the IO wait hooks (php-src branch fpm-worker-async)")
+var errAsyncUnsupported = errors.New("concurrency > 1 needs a PHP build with the IO provider API (php-src branch fpm-async)")
 
 func newAsyncThread(handler *workerThread) (*asyncThread, error) {
 	var p, e [2]int
@@ -314,7 +314,7 @@ func (a *asyncThread) takeToken() {
 }
 
 // validateAsyncWorkers rejects the workers a PHP without the hooks cannot run
-// and installs the wait handler, before any PHP thread exists.
+// and sets up the process wide part, before any PHP thread exists.
 func startAsyncSupport(opts []workerOpt) error {
 	needed := false
 	for _, o := range opts {

@@ -216,8 +216,8 @@ func WithWorkerMaxThreads(num int) WorkerOption {
 
 // WithWorkerConcurrency lets each thread of the worker serve up to num requests
 // at the same time, each in its own fiber. While a request waits for IO that
-// goes through PHP's IO wait hook the thread runs another one. 0 and 1 are a
-// plain worker. EXPERIMENTAL: needs a PHP build with the hook, see
+// goes through PHP's IO provider API the thread runs another one. 0 and 1 are a
+// plain worker. EXPERIMENTAL: needs a PHP build with the IO provider API, see
 // DESIGN-async.md.
 func WithWorkerConcurrency(num int) WorkerOption {
 	return func(w *workerOpt) error {

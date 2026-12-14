@@ -1,8 +1,9 @@
 # Async worker mode (experimental, local branch)
 
 Status: experiment on branch `async-worker-mode`. Not for upstream as is. It
-needs a PHP build that carries the IO wait hooks of the php-src branch
-`fpm-worker-async` (`php_io_wait_handler`, the request context
+needs a PHP build that carries the IO provider API of the php-src branch
+`fpm-async` of `jwage/php-src` (continuing php/php-src PR 23997:
+`php_io_hooks.h`, `php_io_hooks_ext.h`, the request context
 `php_request_context_*` and the worker lifecycle `php_worker_*`, see
 `sapi/fpm/docs/IO-HOOK.md` and `REQUEST-CONTEXT.md` there). On a PHP without
 those symbols the async code is not compiled in (`FRANKENPHP_ASYNC`, below) and
@@ -11,7 +12,7 @@ nothing changes.
 ## Goal
 
 One worker thread serves up to N requests at the same time. While a request
-waits for IO that goes through the hook (a Postgres query, `sleep`, a curl or
+waits for IO that goes through the IO provider (a Postgres query, `sleep`, a curl or
 stream socket call) the thread runs another request. The application code does
 not change; the worker script picks a request's own state, see "Isolation".
 
@@ -36,7 +37,7 @@ worker.handleRequest(fc)                              frankenphp_handle_request(
 feeder goroutine (one per async thread)                   wake fd readable:
   token <- sem            (a free slot exists)              go_frankenphp_async_next(slot) -> fc
   fc <- requestChan | worker.requestChan | drain            start fiber: request startup, $fn()
-  queue.push(fc); write(wake pipe)                        fiber waits (php_io_wait_handler):
+  queue.push(fc); write(wake pipe)                        fiber waits (provider run()):
                                                             park request state, switch to scheduler
 <-fc.done                                                 fds ready / deadline:
                                                             unpark state, switch into the fiber
@@ -92,13 +93,17 @@ worker needs around a request, and `php_worker_boot_done()` records the state a
 request starts from. The only state FrankenPHP keeps itself, the env tables, is
 one `php_request_state_ops` entry (`frankenphp.env`, in `frankenphp.c`).
 
-- `php_io_wait_claim("frankenphp", fa_wait, fa_can_yield)` (a refused claim means another
-  runtime owns the hook: no concurrency), with `php_request_context_set_idle()` for
-  the unbound state, once, before the PHP threads start. The handler is a
-  process wide pointer but is only installed when some worker has
-  `concurrency > 1`. On a
-  thread that is not inside a fiber of its own scheduler (every other FrankenPHP
-  thread) it calls `poll()`.
+- An IO provider for each worker thread: `fa_io_run()` registered with
+  `php_io_hooks_ext_register()` when the thread's scheduler starts (`FG(io_hooks)`
+  is per thread; a provider another owner installed first is not replaced, and the
+  worker script gets an Error instead of running requests side by side). It parks
+  the running request for a poll, timer, `Any`, or a read, write, accept or
+  connect that would block, and answers Unsupported (the core waits itself,
+  blocking) where a fiber switch is not allowed, outside a request of the
+  scheduler, and for files, fsync and name lookups. A request being torn down
+  gets a cancelled wait with the unwind exception of `exit()` pending, never a
+  bailout. `php_request_context_set_idle()` for the unbound state is set once,
+  before the PHP threads start, and only when some worker has `concurrency > 1`.
 - One slot per request in flight: a `zend_fiber_context`, a
   `php_request_context` that holds the request's state while it is set aside,
   and an execution time budget.
@@ -143,14 +148,14 @@ as `reactphp-experiment/symfony-kernel-per-slot.php`).
 
 ## What yields and what does not
 
-Only waits that go through the hook yield: see `BLOCKING-IO.md` in the php-src
+Only waits that go through the IO provider yield: see `BLOCKING-IO.md` in the php-src
 branch. In particular, in this SAPI:
 
 - reading a request body and writing the response go through goroutines and
   yield (see "Request body and response (as built)" below); status and headers
   are written on the thread,
 - CPU work does not yield,
-- calls into libraries that do their own IO and do not use the hook block.
+- calls into libraries that do their own IO and do not use the IO provider block.
 
 ## Tests (Go, `async_test.go`)
 
@@ -161,8 +166,8 @@ branch. In particular, in this SAPI:
 
 ## Build and flags
 
-`frankenphp_async.c` is compiled when `php_io_wait_handler` exists; the check is
-done in the C header with `__has_include(<php_worker.h>)`. Without it
+`frankenphp_async.c` is compiled when the IO provider API exists; the check is
+done in the C header with `__has_include(<php_io_hooks_ext.h>)` (and `<php_worker.h>`). Without it
 `concurrency > 1` is rejected at startup with a clear error.
 
 ## As built: differences found while implementing

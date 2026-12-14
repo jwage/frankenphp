@@ -192,7 +192,8 @@ void frankenphp_update_local_thread_context(bool is_worker, int concurrency);
 
 /* Async worker mode needs the IO wait hooks of a PHP that carries them */
 bool frankenphp_async_supported(void);
-/* Installs php_io_wait_handler, once, before any PHP thread starts */
+/* Sets up what is process wide for async workers, once, before any PHP
+ * thread starts. The IO provider is registered by each worker thread. */
 bool frankenphp_async_install(void);
 
 int frankenphp_execute_script_cli(char *script, int argc, char **argv,

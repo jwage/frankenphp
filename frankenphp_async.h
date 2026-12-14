@@ -1,13 +1,14 @@
 #ifndef _FRANKENPHP_ASYNC_H
 #define _FRANKENPHP_ASYNC_H
 
-/* Async worker mode (DESIGN-async.md) needs the IO wait hook and the request
- * context API of the php-src branch "fpm-worker-async" (php_worker.h,
- * php_request_context.h). Everything is compiled out of a PHP without them, or
+/* Async worker mode (DESIGN-async.md) needs the IO provider API and the
+ * request context API of the php-src branch "fpm-async" (php_io_hooks.h,
+ * php_io_hooks_ext.h, php_worker.h, php_request_context.h). Everything is compiled out of a PHP without them, or
  * when FRANKENPHP_NO_ASYNC is defined. */
 #if !defined(PHP_WIN32) && !defined(FRANKENPHP_NO_ASYNC) && \
     defined(__has_include)
-#if __has_include(<php_worker.h>) && __has_include(<php_request_context.h>)
+#if __has_include(<php_worker.h>) && __has_include(<php_request_context.h>) && \
+    __has_include(<php_io_hooks_ext.h>)
 #define FRANKENPHP_ASYNC 1
 #endif
 #endif
