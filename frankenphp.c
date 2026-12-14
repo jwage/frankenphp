@@ -58,6 +58,10 @@
 #include <sapi/cli/cli.h>
 #endif
 #include "emulate_php_cli.h"
+#include "frankenphp_async.h"
+#ifdef FRANKENPHP_ASYNC
+#include <php_request_context.h>
+#endif
 
 #include "_cgo_export.h"
 #include "frankenphp_arginfo.h"
@@ -140,6 +144,8 @@ HashTable *main_thread_env = NULL;
 
 static THREAD_LOCAL uintptr_t thread_index;
 static THREAD_LOCAL bool is_worker_thread = false;
+/* requests this thread serves at once, 0 or 1 is a plain worker */
+FRANKENPHP_THREAD_LOCAL int frankenphp_async_concurrency = 0;
 /* putenv() overrides layered over the other env tables, an IS_NULL entry
  * unsets the variable */
 static THREAD_LOCAL HashTable *sandboxed_env = NULL;
@@ -409,14 +415,15 @@ void frankenphp_release_thread_for_kill(force_kill_slot slot) {
 #endif
 }
 
-void frankenphp_update_local_thread_context(bool is_worker) {
+void frankenphp_update_local_thread_context(bool is_worker, int concurrency) {
   is_worker_thread = is_worker;
+  frankenphp_async_concurrency = is_worker ? concurrency : 0;
 
   /* workers should keep running if the user aborts the connection */
   PG(ignore_user_abort) = is_worker ? 1 : original_user_abort_setting;
 }
 
-static void frankenphp_update_request_context() {
+void frankenphp_update_request_context() {
   /* the server context is stored on the go side, still SG(server_context) needs
    * to not be NULL */
   frankenphp_local_server_ctx.thread_index = thread_index;
@@ -431,7 +438,7 @@ static void frankenphp_update_request_context() {
   php_handle_auth_data(authorization_header);
 }
 
-static void frankenphp_free_request_context() {
+void frankenphp_free_request_context() {
   if (SG(request_info).cookie_data != NULL) {
     free(SG(request_info).cookie_data);
     SG(request_info).cookie_data = NULL;
@@ -478,7 +485,7 @@ static bool frankenphp_release_super_globals_once() {
 }
 
 /* Destructors must run before the next client's output is active */
-static void frankenphp_release_super_globals() {
+void frankenphp_release_super_globals() {
   /* a destructor can put data back into a superglobal already released */
   while (frankenphp_release_super_globals_once()) {
   }
@@ -486,7 +493,7 @@ static void frankenphp_release_super_globals() {
 
 /* reset all 'auto globals' in worker mode except of $_ENV
  * see: php_hash_environment() */
-static void frankenphp_reset_super_globals() {
+void frankenphp_reset_super_globals() {
   zend_try {
     /* only $_FILES needs to be flushed explicitly
      * $_GET, $_POST, $_COOKIE and $_SERVER are flushed on reimport
@@ -539,7 +546,7 @@ typedef struct {
 /* Matches the body by address: userland may already have closed and freed it.
  * A php://input stream kept by the application reads it through a raw
  * pointer, the body then lives as long as the worker script. */
-static void frankenphp_release_request_body(php_stream *request_body) {
+void frankenphp_release_request_body(php_stream *request_body) {
   zend_resource *body_res = NULL;
   zend_resource *res;
   ZEND_HASH_FOREACH_PTR(&EG(regular_list), res) {
@@ -700,6 +707,53 @@ bool frankenphp_shutdown_dummy_request(void) {
 
   return true;
 }
+
+#ifdef FRANKENPHP_ASYNC
+/* Overlapping requests each have their own env tables. The request context
+ * moves them out when a request is set aside and back when it continues. The
+ * rest of the request state is the engine's and the modules'. */
+typedef struct {
+  HashTable *prepared;
+  HashTable *sandboxed;
+} frankenphp_env_state;
+
+static void frankenphp_env_suspend(void *state) {
+  frankenphp_env_state *saved = state;
+
+  saved->prepared = prepared_env;
+  saved->sandboxed = sandboxed_env;
+  prepared_env = NULL;
+  sandboxed_env = NULL;
+}
+
+static void frankenphp_env_resume(const void *state) {
+  const frankenphp_env_state *saved = state;
+
+  prepared_env = saved->prepared;
+  sandboxed_env = saved->sandboxed;
+}
+
+static const php_request_state_ops frankenphp_env_ops = {
+    .name = "frankenphp.env",
+    .description = "the env tables of the request: the variables of its host "
+                   "and what putenv() set",
+    .size = sizeof(frankenphp_env_state),
+    .suspend = frankenphp_env_suspend,
+    .resume = frankenphp_env_resume,
+    .scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+};
+
+void frankenphp_env_release(void) {
+  if (prepared_env != NULL) {
+    zend_hash_release(prepared_env);
+    prepared_env = NULL;
+  }
+  if (sandboxed_env != NULL) {
+    zend_hash_release(sandboxed_env);
+    sandboxed_env = NULL;
+  }
+}
+#endif
 
 /* Copies worker_env then prepared_env into ht, the latter wins */
 static void frankenphp_copy_prepared_env(HashTable *ht) {
@@ -1018,6 +1072,12 @@ PHP_FUNCTION(frankenphp_handle_request) {
     RETURN_THROWS();
   }
 
+#ifdef FRANKENPHP_ASYNC
+  if (frankenphp_async_concurrency > 1) {
+    RETURN_BOOL(frankenphp_async_handle_request(&fci, &fcc));
+  }
+#endif
+
   frankenphp_release_super_globals();
   if (EG(exception)) {
     RETURN_THROWS();
@@ -1283,6 +1343,9 @@ static zend_class_entry *frankenphp_ce_request_body_too_large_exception;
 
 PHP_MINIT_FUNCTION(frankenphp) {
   register_frankenphp_symbols(module_number);
+#ifdef FRANKENPHP_ASYNC
+  php_request_state_register(&frankenphp_env_ops);
+#endif
   frankenphp_ce_request_body_too_large_exception =
       register_class_FrankenPHP_RequestBodyTooLargeException(zend_ce_exception);
 #ifndef PHP_WIN32
@@ -1487,6 +1550,12 @@ static size_t frankenphp_ub_write(const char *str, size_t str_length) {
     frankenphp_handle_aborted_connection();
   }
 
+#ifdef FRANKENPHP_ASYNC
+  if (frankenphp_async_concurrency > 1) {
+    frankenphp_async_after_write();
+  }
+#endif
+
   return result.r0;
 }
 
@@ -1532,8 +1601,20 @@ static void frankenphp_sapi_flush(void *server_context) {
 }
 
 static size_t frankenphp_read_post(char *buffer, size_t count_bytes) {
-  struct go_read_post_return result =
-      go_read_post(frankenphp_thread_index(), buffer, count_bytes);
+  struct go_read_post_return result;
+
+#ifdef FRANKENPHP_ASYNC
+  size_t async_read = 0;
+  bool async_too_large = false;
+
+  if (frankenphp_async_concurrency > 1 &&
+      frankenphp_async_read_post(buffer, count_bytes, &async_read,
+                                 &async_too_large)) {
+    result.r0 = async_read;
+    result.r1 = async_too_large;
+  } else
+#endif
+    result = go_read_post(frankenphp_thread_index(), buffer, count_bytes);
 
   /* php://input can't report read errors, throw so user code doesn't take
    * the truncated body for a complete one. Worker request startup and
@@ -1764,6 +1845,14 @@ static char *frankenphp_getenv(const char *name, size_t name_len) {
   return NULL;
 }
 
+#if PHP_VERSION_ID >= 80700
+/* PHP 8.7 SAPIs return a zend_string from getenv() */
+static zend_string *frankenphp_getenv_zstr(const char *name, size_t name_len) {
+  char *value = frankenphp_getenv(name, name_len);
+  return value ? zend_string_init(value, strlen(value), 0) : NULL;
+}
+#endif
+
 /* php.ini files and php_ini directives override these defaults. */
 static void frankenphp_ini_defaults(HashTable *configuration_hash) {
   if (go_is_hot_reload_enabled()) {
@@ -1788,7 +1877,11 @@ sapi_module_struct frankenphp_sapi_module = {
     frankenphp_ub_write,   /* unbuffered write */
     frankenphp_sapi_flush, /* flush */
     NULL,                  /* get uid */
+#if PHP_VERSION_ID >= 80700
+    frankenphp_getenv_zstr, /* getenv, PHP 8.7 signature */
+#else
     frankenphp_getenv,     /* getenv */
+#endif
 
     php_error, /* error handler */
 
@@ -1991,6 +2084,9 @@ static void *php_thread(void *arg) {
           EXPECTED(open_primary_script(&file_handle))) {
         php_execute_script(&file_handle);
       }
+#ifdef FRANKENPHP_ASYNC
+      frankenphp_async_abort();
+#endif
 #ifndef PHP_WIN32
       if (UNEXPECTED(is_forked_child)) {
         _exit(EG(exit_status));

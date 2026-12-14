@@ -107,6 +107,7 @@ You can also explicitly configure FrankenPHP using the [global option](https://c
 		worker {
 			file <path> # Sets the path to the worker script.
 			num <num> # Sets the number of PHP threads to start, defaults to 2x the number of available CPUs.
+			concurrency <num> # (experimental) Requests one worker thread serves at once, each in its own fiber. Needs a PHP build with the IO provider API, see async.md. Default: 1.
 			env <key> <value> # Sets an extra environment variable to the given value. Can be specified more than once for multiple environment variables.
 			watch <path> # Sets the path to watch for file changes. Can be specified more than once for multiple paths.
 			name <name> # Sets the name of the worker, used in logs and metrics. Default: absolute path of worker file

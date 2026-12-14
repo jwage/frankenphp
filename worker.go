@@ -27,6 +27,8 @@ type worker struct {
 	matchRequest           func(*http.Request) bool
 	num                    int
 	maxThreads             int
+	concurrency            int
+	nextThread             atomic.Uint32
 	requestOptions         []RequestOption
 	requestChan            chan *frankenPHPContext
 	threads                []*phpThread
@@ -210,6 +212,7 @@ func newWorker(o workerOpt) (*worker, error) {
 		requestOptions:         o.requestOptions,
 		num:                    o.num,
 		maxThreads:             o.maxThreads,
+		concurrency:            o.concurrency,
 		requestChan:            make(chan *frankenPHPContext),
 		threads:                make([]*phpThread, 0, o.num),
 		maxConsecutiveFailures: o.maxConsecutiveFailures,
@@ -330,7 +333,14 @@ func (worker *worker) handleRequest(fc *frankenPHPContext) error {
 	if worker.queuedRequests.Load() == 0 {
 		// dispatch requests to all worker threads in order
 		worker.threadMutex.RLock()
-		for _, thread := range worker.threads {
+		// an async worker's threads each take many requests: spread them
+		// instead of filling the first thread
+		start := 0
+		if worker.concurrency > 1 && len(worker.threads) > 1 {
+			start = int(worker.nextThread.Add(1) % uint32(len(worker.threads)))
+		}
+		for i := range worker.threads {
+			thread := worker.threads[(start+i)%len(worker.threads)]
 			select {
 			case thread.requestChan <- fc:
 				worker.threadMutex.RUnlock()

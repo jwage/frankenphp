@@ -30,6 +30,8 @@ type workerConfig struct {
 	Num int `json:"num,omitempty"`
 	// MaxThreads sets the maximum number of threads for this worker.
 	MaxThreads int `json:"max_threads,omitempty"`
+	// Concurrency lets each thread of the worker serve up to this many requests at once (experimental, see DESIGN-async.md).
+	Concurrency int `json:"concurrency,omitempty"`
 	// Env sets an extra environment variable to the given value. Can be specified more than once for multiple environment variables.
 	Env map[string]string `json:"env,omitempty"`
 	// Directories to watch for file changes
@@ -99,6 +101,17 @@ func unmarshalWorker(d *caddyfile.Dispenser) (workerConfig, error) {
 			}
 
 			wc.MaxThreads = v
+		case "concurrency":
+			if !d.NextArg() {
+				return wc, d.ArgErr()
+			}
+
+			v, err := parseNonNegativeInt(d)
+			if err != nil {
+				return wc, err
+			}
+
+			wc.Concurrency = v
 		case "env":
 			args := d.RemainingArgs()
 			if len(args) != 2 {
@@ -140,7 +153,7 @@ func unmarshalWorker(d *caddyfile.Dispenser) (workerConfig, error) {
 
 			wc.MaxConsecutiveFailures = new(v)
 		default:
-			return wc, wrongSubDirectiveError("worker", "name, file, num, env, watch, match, max_consecutive_failures, max_threads", v)
+			return wc, wrongSubDirectiveError("worker", "name, file, num, env, watch, match, max_consecutive_failures, max_threads, concurrency", v)
 		}
 	}
 
@@ -160,6 +173,7 @@ func (wc *workerConfig) toWorkerOptions() ([]frankenphp.WorkerOption, error) {
 		frankenphp.WithWorkerEnv(wc.Env),
 		frankenphp.WithWorkerWatchMode(wc.Watch),
 		frankenphp.WithWorkerMaxThreads(wc.MaxThreads),
+		frankenphp.WithWorkerConcurrency(wc.Concurrency),
 	}
 
 	if wc.MaxConsecutiveFailures != nil {
